@@ -386,6 +386,107 @@ class GLRenderer:
             raise FileNotFoundError(
                 "Manglende teksturer. Sørg for at filene ligger i assets/textures/")
 
+        # Ensure slate floor texture exists; generate if missing
+        slate_path = base / "slate.png"
+        if not slate_path.exists():
+            # Procedurally (re)generate a realistic grey slate tile texture and overwrite the asset
+            size = 512
+            surf = pygame.Surface((size, size), pygame.SRCALPHA)
+            base_col = (84, 88, 94)
+            surf.fill(base_col)
+
+            def noise(x: int, y: int) -> float:
+                n = (x * 73856093) ^ (y * 19349663)
+                n = (n << 13) ^ n
+                return 1.0 - ((n * (n * n * 15731 + 789221) + 1376312589) & 0x7fffffff) / 1073741824.0
+
+            def fnoise(x: float, y: float) -> float:
+                amp = 1.0
+                freq = 1.0 / 64.0
+                total = 0.0
+                norm = 0.0
+                for _ in range(5):
+                    xi = int(x * freq)
+                    yi = int(y * freq)
+                    n00 = noise(xi, yi)
+                    n10 = noise(xi + 1, yi)
+                    n01 = noise(xi, yi + 1)
+                    n11 = noise(xi + 1, yi + 1)
+                    fx = (x * freq) - xi
+                    fy = (y * freq) - yi
+                    nx0 = n00 * (1 - fx) + n10 * fx
+                    nx1 = n01 * (1 - fx) + n11 * fx
+                    val = nx0 * (1 - fy) + nx1 * fy
+                    total += val * amp
+                    norm += amp
+                    amp *= 0.5
+                    freq *= 2.0
+                return total / max(1e-6, norm)
+
+            arr = pygame.PixelArray(surf)
+            for y in range(size):
+                for x in range(size):
+                    n = fnoise(x, y)
+                    vein = fnoise(x * 1.5 + y * 0.2, y * 1.3 - x * 0.15)
+                    mix = 0.6 * n + 0.4 * vein
+                    delta = int(12 * mix)
+                    r = max(0, min(255, base_col[0] + delta))
+                    g = max(0, min(255, base_col[1] + delta))
+                    b = max(0, min(255, base_col[2] + delta + 2))
+                    arr[x, y] = (r << 16) | (g << 8) | b
+            del arr
+
+            tile = size // 4
+            grout_col = (58, 60, 64, 255)
+            for i in range(5):
+                t = i * tile
+                for y in range(size):
+                    x = t + int(2 * math.sin(y * 0.08 + i * 1.7))
+                    if 0 <= x < size:
+                        surf.set_at((x, y), grout_col)
+                        if x+1 < size:
+                            surf.set_at((x+1, y), grout_col)
+                for x in range(size):
+                    y = t + int(2 * math.sin(x * 0.07 + i * 1.3))
+                    if 0 <= y < size:
+                        surf.set_at((x, y), grout_col)
+                        if y+1 < size:
+                            surf.set_at((x, y+1), grout_col)
+
+            for i in range(1, 4):
+                t = i * tile
+                for y in range(size):
+                    for dx in (-2, -1, 1, 2):
+                        x = t + dx
+                        if 0 <= x < size:
+                            r,g,b,a = surf.get_at((x, y))
+                            r = int(r * 0.92)
+                            g = int(g * 0.92)
+                            b = int(b * 0.92)
+                            surf.set_at((x, y), (r, g, b, a))
+                for x in range(size):
+                    for dy in (-2, -1, 1, 2):
+                        y = t + dy
+                        if 0 <= y < size:
+                            r,g,b,a = surf.get_at((x, y))
+                            r = int(r * 0.92)
+                            g = int(g * 0.92)
+                            b = int(b * 0.92)
+                            surf.set_at((x, y), (r, g, b, a))
+
+            rng = random.Random(1337)
+            for _ in range(2000):
+                x = rng.randrange(size)
+                y = rng.randrange(size)
+                r,g,b,a = surf.get_at((x, y))
+                d = rng.choice([-30, -20, -10, 10])
+                surf.set_at((x, y), (max(0, min(255, r + d)), max(0, min(255, g + d)), max(0, min(255, b + d)), a))
+
+            try:
+                pygame.image.save(surf, str(slate_path))
+            except Exception as e:
+                print("[GLRenderer] Kunne ikke lagre generert slate.png:", e)
+
         def _load(path: Path, size: int = 512) -> int:
             print(f"[GLRenderer] Laster: {path}")
             surf = pygame.image.load(str(path)).convert_alpha()
@@ -401,6 +502,8 @@ class GLRenderer:
         self.textures[2] = _load(files[2], 512)
         self.textures[3] = _load(files[3], 512)
         self.textures[4] = _load(files[4], 512)
+        # Floor slate texture as ID 5
+        self.textures[5] = _load(slate_path, 512)
 
         # Sprite (kule) – behold prosedyre
         self.textures[99] = surface_to_texture(make_bullet_texture())
@@ -530,30 +633,76 @@ def cast_and_build_wall_batches() -> dict[int, list[float]]:
     return batches
 
 def build_fullscreen_background() -> np.ndarray:
-    """To store quads (himmel/gulv), farget med vertex-color, tegnes uten tekstur."""
-    # Himmel (øverst halvdel)
+    """Return only sky quad (colored); floor will be textured separately."""
     sky_col = (40/255.0, 60/255.0, 90/255.0)
-    floor_col = (35/255.0, 35/255.0, 35/255.0)
     verts: list[float] = []
 
-    # Quad helper
     def add_quad(x0, y0, x1, y1, col):
         r, g, b = col
-        depth = 1.0  # lengst bak
-        # u,v er 0 (vi bruker hvit 1x1 tekstur)
+        depth = 1.0
         verts.extend([
             x0, y0, 0.0, 0.0, r, g, b, depth,
             x0, y1, 0.0, 1.0, r, g, b, depth,
             x1, y0, 1.0, 0.0, r, g, b, depth,
-
             x1, y0, 1.0, 0.0, r, g, b, depth,
             x0, y1, 0.0, 1.0, r, g, b, depth,
             x1, y1, 1.0, 1.0, r, g, b, depth,
         ])
 
-    # Koordinater i NDC
-    add_quad(-1.0,  1.0,  1.0,  0.0, sky_col)   # øvre halvdel
-    add_quad(-1.0,  0.0,  1.0, -1.0, floor_col) # nedre halvdel
+    add_quad(-1.0,  1.0,  1.0,  0.0, sky_col)
+    return np.asarray(verts, dtype=np.float32).reshape((-1, 8))
+
+def build_textured_floor() -> np.ndarray:
+    """
+    Perspective-correct floor rendering (floor casting) locked to world.
+    Computes world positions per screen row and maps slate texture using
+    world-space UVs so it appears flat and stable.
+    """
+    if HEIGHT <= 0:
+        return np.zeros((0, 8), dtype=np.float32)
+
+    verts: list[float] = []
+    r = g = b = 1.0
+
+    TILE_REPEAT = 1.0  # repeats per world unit; adjust for visual scale
+
+    # Precompute edge ray directions as in game.py
+    ray_dir_left_x  = dir_x - plane_x
+    ray_dir_left_y  = dir_y - plane_y
+    ray_dir_right_x = dir_x + plane_x
+    ray_dir_right_y = dir_y + plane_y
+
+    for y in range(HALF_H, HEIGHT):
+        y0_ndc = y_ndc(y)
+        y1_ndc = y_ndc(y + 1)
+        row = max(1, y - HALF_H)
+        posZ = 0.5 * HEIGHT
+        rowDist = posZ / row
+
+        left_world_x  = player_x + rowDist * ray_dir_left_x
+        left_world_y  = player_y + rowDist * ray_dir_left_y
+        right_world_x = player_x + rowDist * ray_dir_right_x
+        right_world_y = player_y + rowDist * ray_dir_right_y
+
+        u0 = left_world_x * TILE_REPEAT
+        v0 = left_world_y * TILE_REPEAT
+        u1 = right_world_x * TILE_REPEAT
+        v1 = right_world_y * TILE_REPEAT
+
+        depth = clamp01(rowDist / FAR_PLANE)
+        x0_ndc = -1.0
+        x1_ndc = 1.0
+        # tri 1
+        verts.extend([x0_ndc, y0_ndc, u0, v0, r, g, b, depth])
+        verts.extend([x0_ndc, y1_ndc, u0, v0, r, g, b, depth])
+        verts.extend([x1_ndc, y0_ndc, u1, v1, r, g, b, depth])
+        # tri 2
+        verts.extend([x1_ndc, y0_ndc, u1, v1, r, g, b, depth])
+        verts.extend([x0_ndc, y1_ndc, u0, v0, r, g, b, depth])
+        verts.extend([x1_ndc, y1_ndc, u1, v1, r, g, b, depth])
+
+    if not verts:
+        return np.zeros((0, 8), dtype=np.float32)
     return np.asarray(verts, dtype=np.float32).reshape((-1, 8))
 
 def build_sprites_batch(bullets: list[Bullet]) -> np.ndarray:
@@ -851,6 +1000,8 @@ def main() -> None:
         # Bakgrunn (himmel/gulv)
         bg = build_fullscreen_background()
         renderer.draw_arrays(bg, renderer.white_tex, use_tex=False)
+        floor = build_textured_floor()
+        renderer.draw_arrays(floor, renderer.textures.get(5, renderer.white_tex), use_tex=True)
 
         # Vegger (batch pr. tex_id)
         batches_lists = cast_and_build_wall_batches()
